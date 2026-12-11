@@ -63,3 +63,63 @@ def exit_reason(pos: dict, price: float, now: dt.datetime) -> str | None:
     if FLATTEN_BEFORE <= now.time() < dt.time(21, 0) or (now.weekday() == 4 and now.time() >= FLATTEN_BEFORE):
         return "session break"
     return None
+
+
+# --- real-time data check ---------------------------------------------------------------------------
+# New trades are only opened on real-time prices. IBKR quietly falls back to 15-minute-delayed prices
+# when the account has no real-time subscription for a stock (Warning 10167), when another session
+# holds the live data (10197), or when the market is closed (frozen). Stops judged on delayed prices
+# fire up to 15 minutes late, so entries need live data.
+DELAYED_CODES = {354, 10089, 10090, 10167, 10168, 10197}
+LIVE_TYPE = 1        # IBKR market data types: 1 live, 2 frozen, 3 delayed, 4 delayed frozen
+
+
+def live_quote(ib, contract):
+    """One snapshot quote. Returns (price, is_live, why_not_live). Never raises on a bad quote."""
+    seen = []
+
+    def on_error(req_id, code, msg, c=None):
+        if code in DELAYED_CODES and (c is None or getattr(c, "conId", None) in (None, 0, contract.conId)):
+            seen.append(code)
+
+    ib.errorEvent += on_error
+    try:
+        t = ib.reqTickers(contract)[0]
+    finally:
+        ib.errorEvent -= on_error
+    px = t.marketPrice()
+    if px != px:
+        px = t.close
+    px = float(px) if px == px and px is not None else None
+    kind = getattr(t, "marketDataType", LIVE_TYPE)
+    if seen:
+        why = f"IBKR sends delayed prices (warning {seen[0]})"
+    elif kind != LIVE_TYPE:
+        why = {2: "frozen prices (market closed)", 3: "delayed prices", 4: "delayed frozen prices"}.get(kind, f"data type {kind}")
+    elif not px or px <= 0:
+        why = "no price"
+    else:
+        why = ""
+    return px, not why, why
+
+
+# --- positions closed outside the bot (by hand in TWS / the app / Client Portal) ----------------------
+def outside_fill_price(ib, symbol: str, action: str, since=None, own_ref: str = ""):
+    """Average price of today's fills for `symbol` on the `action` side ("BUY"/"SELL") that this bot did NOT
+    place (orderRef differs), at or after `since`. (price, shares) or (None, 0). Never raises."""
+    side = {"BUY": "BOT", "SELL": "SLD"}[action]
+    try:
+        fills = ib.reqExecutions()
+    except Exception:
+        return None, 0
+    shares = value = 0.0
+    for f in fills or []:
+        e = f.execution
+        if f.contract.symbol != symbol or e.side != side or (own_ref and getattr(e, "orderRef", "") == own_ref):
+            continue
+        when = getattr(f, "time", None) or getattr(e, "time", None)
+        if since is not None and when is not None and when < since:
+            continue
+        shares += float(e.shares)
+        value += float(e.shares) * float(e.price)
+    return (value / shares, int(shares)) if shares else (None, 0)

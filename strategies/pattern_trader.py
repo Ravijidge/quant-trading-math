@@ -48,8 +48,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).parent))
 from qtmath import level09_microstructure as micro  # noqa: E402
 import paths  # noqa: E402
+import vwap_reversion as V  # noqa: E402
 from trading_rules import (FLATTEN_BEFORE, MAX_OPEN, POSITION_PCT, exit_reason, in_segments,  # noqa: E402
-                           load_watchlist)
+                           live_quote, load_watchlist, outside_fill_price)
 
 NY = ZoneInfo("America/New_York")
 HERE = Path(__file__).parent
@@ -57,6 +58,7 @@ SUGGESTIONS = paths.record("suggestions.jsonl")          # written by news_sugge
 STATE = paths.state("pattern_trader_state.json")
 TRADES_CSV = paths.record("pattern_trades_log.csv")
 DECISIONS = paths.record("pattern_decisions.jsonl")
+RATINGS = paths.record("suggester_ratings.jsonl")     # every headline the news suggester rated (news filter for reversion)
 PNL_CSV = paths.record("pnl_log.csv")        # positions and profit/loss after every run
 ORDERS = paths.record("orders.jsonl")        # every order, fill, commission, cancel and final status (source of truth)
 FILL_WAIT_SEC = 60                           # how long an order may work before the unfilled rest is cancelled
@@ -139,6 +141,7 @@ class PatternTrader:
         self.state = {"done": {}, "pending": [], "open": {}, "day": "", "traded_today": [], "scan_pos": 0,
                       "realized_today": 0.0}
         self.last_px = {}
+        self.blocked = {}            # stock -> (when, why) entries were refused for lack of real-time prices
         if STATE.exists():
             try:
                 self.state.update(json.loads(STATE.read_text()))
@@ -170,8 +173,15 @@ class PatternTrader:
             self.ib.execDetailsEvent += self.on_fill
             self.ib.commissionReportEvent += self.on_commission
             self._events_on = True
-        log.info("connected to %s (%s), pattern-only slots: %s of %d", self.acct,
-                 "TRADING" if self.args.trade else "DRY RUN", getattr(self.args, "pattern_slots", 0), MAX_OPEN)
+        if self.reversion():
+            log.info("connected to %s (%s), strategy: VWAP mean reversion (up to %d positions, regular hours only)",
+                     self.acct, "TRADING" if self.args.trade else "DRY RUN", MAX_OPEN)
+        else:
+            log.info("connected to %s (%s), strategy: momentum, pattern-only slots: %s of %d", self.acct,
+                     "TRADING" if self.args.trade else "DRY RUN", getattr(self.args, "pattern_slots", 0), MAX_OPEN)
+
+    def reversion(self):
+        return getattr(self.args, "strategy", "momentum") == "reversion"
 
     def contract(self, sym):
         from ib_async import Stock
@@ -199,6 +209,26 @@ class PatternTrader:
         t = self.ib.reqTickers(self.contract(sym))[0]
         px = t.marketPrice()
         return t.bid, t.ask, (px if px == px else t.close)
+
+    def live(self, sym):
+        """(True, "") only when IBKR sends this stock's prices in real time. New trades need it."""
+        c = self.contract(sym)
+        if c is None:
+            return False, "unknown contract"
+        _, ok, why = live_quote(self.ib, c)
+        return ok, why
+
+    def realtime_ok(self, sym):
+        """Checks real-time data before an entry; logs (at most every 30 min per stock) when it blocks one."""
+        ok, why = self.live(sym)
+        if ok:
+            self.blocked.pop(sym, None)
+            return True
+        last = self.blocked.get(sym)
+        if last is None or (self.now() - last[0]).total_seconds() >= 1800:
+            log.warning("NOT opening %s: %s -- new trades need real-time prices", sym, why)
+            self.blocked[sym] = (self.now(), why)
+        return False
 
     def net_liq(self):
         return next(float(v.value) for v in self.ib.accountSummary(self.acct)
@@ -315,6 +345,31 @@ class PatternTrader:
         log.info("CLOSED %s %s %d: %s -> %s (%s) P&L $%s", row["side"], sym, pos["qty"], pos["entry"], exit_px, why,
                  row["pnl_usd"])
 
+    def outside_fill(self, sym, action, since):
+        """(price, shares) of fills for sym that this bot didn't place, e.g. a manual close in TWS or the app."""
+        return outside_fill_price(self.ib, sym, action, since, own_ref="pattern_trader")
+
+    def record_outside_close(self, sym, pos, closed_qty):
+        """A position (or part) was closed by hand: write it to the trades log and realized P&L like any exit,
+        at the price IBKR actually filled it (or the current price if IBKR doesn't report the fill)."""
+        try:
+            opened = dt.datetime.fromisoformat(pos["opened"])
+        except (KeyError, ValueError, TypeError):
+            opened = None
+        px, _ = self.outside_fill(sym, "SELL" if pos["side"] > 0 else "BUY", opened)
+        why = "closed outside the bot"
+        if px is None:
+            px = self.last_px.get(sym) or self.quote(sym)[2]
+            why += " (price approx: fill not found)"
+        if not px or px != px:
+            log.error("%s: closed outside the bot but no price to record it at; P&L not counted", sym)
+            return
+        self.ledger("outside_close", sym, qty=pos["side"] * closed_qty, price=float(px), reason=why)
+        self.record(sym, {**pos, "qty": closed_qty}, px, why)
+        self.state.setdefault("traded_today", [])
+        if sym not in self.state["traded_today"]:
+            self.state["traded_today"].append(sym)          # don't jump straight back in today
+
     # -- IBKR is the truth: checked at startup and every minute
     def reconcile(self, startup=True):
         """Match memory to IBKR's positions. Startup also cancels leftover orders and lists other positions."""
@@ -331,11 +386,19 @@ class PatternTrader:
         for sym, pos in list(self.state["open"].items()):
             qty, _ = broker.get(sym, (0, 0.0))
             if qty == 0 or (qty > 0) != (pos["side"] > 0):
-                log.warning("%s: %s in memory but not at IBKR (or direction changed) -> forgotten", tag, sym)
+                log.warning("%s: %s closed outside the bot (in memory, not at IBKR) -> recorded and forgotten", tag, sym)
                 self.ledger("position_forgotten", sym, memory_qty=pos["side"] * pos["qty"], ibkr_qty=qty, by=tag)
+                self.record_outside_close(sym, pos, pos["qty"])
                 del self.state["open"][sym]
                 changed = True
-            elif abs(qty) != pos["qty"]:
+            elif abs(qty) < pos["qty"]:
+                log.warning("%s: %s qty %d in memory, %d at IBKR -> part closed outside the bot, recorded", tag, sym,
+                            pos["qty"], abs(qty))
+                self.ledger("position_qty_fixed", sym, memory_qty=pos["qty"], ibkr_qty=abs(qty), by=tag)
+                self.record_outside_close(sym, pos, pos["qty"] - abs(qty))
+                pos["qty"] = abs(qty)
+                changed = True
+            elif abs(qty) > pos["qty"]:
                 log.warning("%s: %s qty %d in memory, %d at IBKR -> using IBKR", tag, sym, pos["qty"], abs(qty))
                 self.ledger("position_qty_fixed", sym, memory_qty=pos["qty"], ibkr_qty=abs(qty), by=tag)
                 pos["qty"] = abs(qty)
@@ -410,7 +473,15 @@ class PatternTrader:
             if not price or price != price:
                 continue
             self.last_px[sym] = float(price)
-            why = exit_reason(pos, price, self.now())
+            if pos.get("source") == "vwap-reversion":
+                now = self.now()
+                vwap = V.session_vwap(self.bars(sym), now.date())
+                why = V.reversion_exit(pos["side"], float(pos["entry"]), dt.datetime.fromisoformat(pos["opened"]),
+                                       float(price), vwap, now)
+                if why == "vwap target":
+                    log.info("%s back at VWAP %.2f (price %.2f)", sym, vwap, price)
+            else:
+                why = exit_reason(pos, price, self.now())
             if why:
                 self.close(sym, sess, why)
 
@@ -432,6 +503,9 @@ class PatternTrader:
             return True
         if held:
             self.decision(sug, "dropped", why="already holding in that direction")
+            return True
+        if self.reversion():
+            self.decision(sug, "dropped", why="reversion strategy takes no news entries (news only blocks fading)")
             return True
         if sym in self.state["traded_today"]:
             self.decision(sug, "dropped", why="already traded today")
@@ -459,6 +533,7 @@ class PatternTrader:
                 return False
         res = self.open_position(sym, wants, sess, "news", info, sug, limit=limit)
         if res is None:
+            sug["waiting_on"] = ("no real-time prices: " + self.blocked[sym][1]) if sym in self.blocked else "entry order not filled"
             return False
         if res is False:
             self.decision(sug, "dropped", why="no price / size 0")
@@ -473,7 +548,10 @@ class PatternTrader:
         return [s_ for s_, p in self.state["open"].items() if p.get("source") == "pattern-only"]
 
     def open_position(self, sym, wants, sess, source, info, sug=None, limit=None):
-        """Size and enter. Returns (qty, fill), False if it can't be sized, None if the order didn't fill."""
+        """Size and enter. Returns (qty, fill), False if it can't be sized, None if the order didn't fill
+        or prices aren't real-time (try again later)."""
+        if not self.realtime_ok(sym):
+            return None
         price = self.quote(sym)[2]
         qty = math.floor(POSITION_PCT * self.net_liq() / price) if price and price == price else 0
         if qty <= 0:
@@ -533,6 +611,61 @@ class PatternTrader:
                                       qty=res[0], price=res[1], pattern=info)
                     return                                # at most one pattern-only entry per minute
 
+    def recent_news(self, now):
+        """Tickers with a headline rated by the news suggester in the last V.NEWS_QUIET_MIN minutes."""
+        out = set()
+        if not RATINGS.exists():
+            return out
+        cutoff = now - dt.timedelta(minutes=V.NEWS_QUIET_MIN)
+        for line in RATINGS.read_text(encoding="utf-8").splitlines()[-500:]:
+            try:
+                r = json.loads(line)
+                if r.get("ticker") and dt.datetime.fromisoformat(r["at"]) >= cutoff:
+                    out.add(r["ticker"].upper())
+            except (ValueError, KeyError, TypeError):
+                continue
+        return out
+
+    def scan_reversion(self, sess):
+        """VWAP mean reversion: fade calm, stretched moves without news. Regular hours only."""
+        now = self.now()
+        if sess != "rth" or len(self.state["open"]) >= MAX_OPEN or self.near_break(now):
+            return
+        if not (V.FIRST_ENTRY <= now.time() < V.LAST_ENTRY):
+            return
+        news = self.recent_news(now)
+        busy = set(self.state["open"]) | set(self.state["traded_today"])
+        cands = [x for x in load_watchlist() if x not in busy and x not in NEVER_TRADE]
+        if not cands:
+            return
+        i = self.state.get("scan_pos", 0) % len(cands)
+        batch = (cands[i:] + cands[:i])[:SCAN_PER_MIN]
+        for sym in batch:
+            self.state["scan_pos"] = i = i + 1
+            if self.held_qty(sym):
+                continue
+            if sym in news:
+                log.debug("%s skipped: news in the last %d min", sym, V.NEWS_QUIET_MIN)
+                continue
+            bars = self.bars(sym)
+            if not bars:
+                if not getattr(self, "warned_no_bars", False):
+                    log.warning("no price bars from IBKR for %s; reversion checks pause until it answers", sym)
+                    self.warned_no_bars = True
+                return
+            self.warned_no_bars = False
+            act, info = V.reversion_signal(bars, now)
+            if not act:
+                continue
+            wants = 1 if act == "BUY" else -1
+            log.info("%s stretched %.2f%% from VWAP (z %.1f, volume %.1fx) and turning -> %s", sym, info["dev_pct"],
+                     info["z"], info["rel_volume"], act)
+            res = self.open_position(sym, wants, sess, "vwap-reversion", info)
+            if res:
+                self.decision({"id": "", "ticker": sym, "action": act, "kind": "vwap-reversion"}, "entered",
+                              qty=res[0], price=res[1], pattern=info)
+            return                                    # at most one new entry per minute
+
     def pnl_snapshot(self):
         """Log and record every open position's P&L plus today's totals."""
         now = self.now().isoformat(timespec="seconds")
@@ -584,12 +717,16 @@ class PatternTrader:
         keep = []
         for sug in self.state["pending"]:
             if now >= dt.datetime.fromisoformat(sug["expires"]):
-                self.decision(sug, "expired", why="pattern never confirmed" if sug.get("kind") != "exit" else "")
+                self.decision(sug, "expired", why=(sug.get("waiting_on") or "pattern never confirmed")
+                              if sug.get("kind") != "exit" else "")
                 continue
             if not self.handle(sug, sess):
                 keep.append(sug)
         self.state["pending"] = keep
-        self.scan_patterns(sess)
+        if self.reversion():
+            self.scan_reversion(sess)
+        else:
+            self.scan_patterns(sess)
         self.save()
         try:
             self.pnl_snapshot()
@@ -607,6 +744,9 @@ class PatternTrader:
                     self.reconcile()
                     first = False
                     log.info("reading %s every %ds", SUGGESTIONS.name, POLL_SEC)
+                    ok, why = self.live("SPY")
+                    log.info("real-time prices: %s", "YES" if ok else
+                             f"NO ({why}) -- no new trades until IBKR sends real-time prices; open positions are still managed")
                 started = time.time()
                 if self.cycle() == "closed":
                     self.sleep(300)
@@ -637,6 +777,8 @@ def main():
     ap.add_argument("--port", type=int, default=4002)
     ap.add_argument("--client-id", type=int, default=23)
     ap.add_argument("--trade", action="store_true", help="place paper orders (default: dry run)")
+    ap.add_argument("--strategy", choices=["momentum", "reversion"], default="momentum",
+                    help="momentum: news + breakout patterns (default). reversion: fade calm stretches from VWAP")
     ap.add_argument("--pattern-slots", type=int, default=1,
                     help="max positions opened on the pattern alone, without news (0 = off; news keeps priority)")
     args = ap.parse_args()

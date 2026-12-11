@@ -59,6 +59,9 @@ class FakeBot(M.Bot):
     def connect(self):
         pass
 
+    def realtime(self):
+        return getattr(self, "live", (True, ""))
+
     def session_today(self, day):
         if not self.session:
             return None
@@ -97,7 +100,14 @@ class FakeBot(M.Bot):
         t.orderStatus.status, t.orderStatus.avgFillPrice = "Filled", px
         self.pos += t.order.totalQuantity * (1 if t.order.action == "BUY" else -1)
 
+    def outside_fill(self, action):
+        return getattr(self, "outside", (None, 0))
+
     def settle(self):  # MOC orders fill at the 16:00 close
+        hand = getattr(self, "hand_close", None)          # (time, shares the user closes by hand)
+        if hand and self.clock.time() >= hand[0]:
+            self.pos -= hand[1]
+            self.hand_close = None
         if self.clock.time() >= dt.time(16, 0):
             for t in self.trades:
                 if t.order.orderType == "MOC" and not t.isDone():
@@ -443,3 +453,41 @@ def test_leftover_without_close_order_is_sold_in_regular_hours():
     b = FakeBot(trade=True, start=at(8), path=up_day, pos=-250)
     b.startup_check(); b.run_day()
     assert b.trades[0].order.action == "BUY" and b.trades[0].order.totalQuantity == 250 and b.trades[0].order.orderType == "MKT"
+
+
+def test_no_entry_without_real_time_prices(tmp_path, caplog):
+    b = FakeBot(trade=True, start=at(8), path=up_day)
+    b.live = (False, "IBKR sends delayed prices (warning 10167)")
+    with caplog.at_level("WARNING"):
+        b.run_day()
+    r = rows(tmp_path)[0]
+    assert b.trades == [] and b.pos == 0 and "no real-time prices" in r["note"]
+    assert "NOT entering BUY" in caplog.text
+
+
+def test_qqq_closed_by_hand_cancels_the_close_order_and_stays_flat(tmp_path):
+    b = FakeBot(trade=True, start=at(8), path=up_day)
+    b.hand_close, b.outside = (dt.time(15, 20), 4901), (102.5, 4901)     # user sells everything at 15:20
+    b.run_day()
+    r = rows(tmp_path)[0]
+    kinds = [(t.order.action, t.order.orderType, t.orderStatus.status) for t in b.trades]
+    assert kinds == [("BUY", "MKT", "Filled"), ("SELL", "MOC", "Cancelled")]    # no reverse position at 16:00
+    assert b.pos == 0 and float(r["exit"]) == 102.5 and "closed outside the bot" in r["note"]
+    assert abs(float(r["pnl_usd"]) - 0.5 * 4901) < 1                      # bought @102, sold by hand @102.50
+
+
+def test_qqq_partly_closed_by_hand_resizes_the_close_order(tmp_path):
+    b = FakeBot(trade=True, start=at(8), path=up_day)
+    b.hand_close, b.outside = (dt.time(15, 20), 1000), (102.5, 1000)
+    b.run_day()
+    r = rows(tmp_path)[0]
+    mocs = [(t.order.totalQuantity, t.orderStatus.status) for t in b.trades if t.order.orderType == "MOC"]
+    assert mocs == [(4901, "Cancelled"), (3901, "Filled")] and b.pos == 0
+    assert int(r["qty"]) == 3901 and "1000 closed outside the bot @ 102.50" in r["note"]
+
+
+def test_user_qqq_trade_after_hand_close_is_left_alone(tmp_path):
+    b = FakeBot(trade=True, start=at(8), path=up_day)
+    b.hand_close, b.outside = (dt.time(15, 20), 4901 + 100), (102.5, 4901)  # sold everything and went 100 short
+    b.run_day()
+    assert b.pos == -100 and [t.order.orderType for t in b.trades] == ["MKT", "MOC"]

@@ -13,6 +13,7 @@ Built on the `qtmath` library in this repo.
 | `trading_rules.py` | Rules shared by the suggester and the pattern trader: position size (10%), max 3 open, -2% stop, +4% target, 2-hour limit, flat before 19:50 ET, watchlist loading, market hours. |
 | `news_suggester.py` | **Bot 1 of the news pair.** Every 5 minutes (setting `CHECK_MINUTES`): new headlines for the watchlist, your holdings and top market news; the AI names the stock and rates it; rules write BUY / SELL / EXIT suggestions to `suggestions.jsonl`. Never trades. |
 | `pattern_trader.py` | **Bot 2 of the news pair.** Acts on suggestions only when the price pattern confirms (momentum: VWAP side, 15-min move, 1.5x volume) within 30 min; EXIT suggestions close at once; also pattern-only trades (stricter pattern, 1 slot by default, news has priority); manages stops/targets. |
+| `vwap_reversion.py` | VWAP mean reversion rules (signal, exits, backtest simulator). Used by `pattern_trader.py --strategy reversion` (`start_vwap_reversion.bat`) and `backtest_vwap_reversion.py` (`backtest_vwap_reversion.bat`). |
 | `start_news_pair.bat` | Starts both news bots in their own windows (or use `start_suggester.bat` / `start_pattern_trader.bat`). |
 | `test_news_pair.py` | Offline tests of both bots and the headline -> suggestion -> trade path. |
 | `news_filter.py` | LLM news filter (Claude, Gemini, Groq, OpenRouter, Hugging Face or local Ollama): the LLM rates the day's IBKR headlines normal / cautious / avoid; the bot trades full / half / no size. Fails safe to "normal". |
@@ -153,6 +154,26 @@ Files: `pattern_trades_log.csv` (closed trades with headline and pattern numbers
 (what happened to every suggestion: entered, exited, expired, dropped and why), `pattern_trader.log`.
 Start both with `start_news_pair.bat`. Note: EXIT suggestions can close any stock you hold that has bad news,
 including ones the pair didn't open (except QQQ).
+
+## VWAP mean reversion (`--strategy reversion`)
+
+The opposite of the momentum pattern: when a stock drifts unusually far from its regular-hours VWAP on calm
+volume and no news, bet on it drifting back.
+
+* **Entry** (10:00–15:30 ET, regular hours only, one per stock per day, up to 3 positions): at least 2.0
+  standard deviations and 0.4% from VWAP, last-15-minute volume at most 2x the session average, and the last
+  1-minute bar already turned back toward VWAP. Stocks with any headline rated by the news suggester in the
+  last 60 minutes are skipped (news moves are real; don't fade them). Real-time prices required, as always.
+* **Exit:** price back at VWAP (target), 1% against the entry (stop), 60 minutes, or 15:55 ET.
+* **News suggestions:** entries are dropped (recorded in `pattern_decisions.jsonl`), EXIT suggestions for held
+  stocks still close them.
+* Trades are marked `vwap-reversion` in `pattern_trades_log.csv`, so they can be compared with momentum trades.
+* All numbers are at the top of `vwap_reversion.py`.
+
+**Backtest first:** `backtest_vwap_reversion.bat` downloads 1-minute bars for the watchlist (read-only client
+25, saved in `strategies/data/bars/`) and prints trades, win rate and average return per trade after costs for
+stretch levels 1.5 / 2.0 / 2.5 / 3.0, plus per-stock results. Every trade goes to
+`records/backtest_vwap_reversion_trades.csv`.
 
 ## Startup checks (run one bot at a time)
 

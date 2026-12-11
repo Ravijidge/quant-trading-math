@@ -25,7 +25,7 @@ def tmp_files(tmp_path, monkeypatch):
     sug = tmp_path / "suggestions.jsonl"
     monkeypatch.setattr(S, "SUGGESTIONS", sug)
     monkeypatch.setattr(P, "SUGGESTIONS", sug)
-    for mod, names in ((S, ("STATE", "RATINGS")), (P, ("STATE", "TRADES_CSV", "DECISIONS", "PNL_CSV", "ORDERS"))):
+    for mod, names in ((S, ("STATE", "RATINGS")), (P, ("STATE", "TRADES_CSV", "DECISIONS", "PNL_CSV", "ORDERS", "RATINGS"))):
         for n in names:
             monkeypatch.setattr(mod, n, tmp_path / getattr(mod, n).name)
     return tmp_path
@@ -185,6 +185,12 @@ class FakeTrader(P.PatternTrader):
     def quote(self, sym):
         p = self.px.get(sym, 100.0)
         return p - 0.01, p + 0.01, p
+
+    def outside_fill(self, sym, action, since):
+        return getattr(self, "outside", (None, 0))
+
+    def live(self, sym):
+        return (False, "delayed prices") if sym in getattr(self, "delayed", ()) else (True, "")
 
     def net_liq(self):
         return 1_000_000.0
@@ -651,7 +657,7 @@ def test_every_minute_sync_adopts_and_forgets(tmp_files, caplog):
     b.clock += dt.timedelta(minutes=1); b.cycle()
     assert "FTNT" not in b.state["open"]
     events = [json.loads(x)["event"] for x in (tmp_files / "orders.jsonl").read_text().splitlines()]
-    assert events == ["position_adopted", "position_forgotten"]
+    assert events == ["position_adopted", "position_forgotten", "outside_close"]
 
 
 class LedgerIB:
@@ -702,3 +708,67 @@ def test_fill_and_commission_events_go_to_ledger(tmp_files):
     lines = [json.loads(x) for x in (tmp_files / "orders.jsonl").read_text().splitlines()]
     assert [(x["event"], x["symbol"]) for x in lines] == [("fill", "FTNT"), ("commission", "FTNT")]
     assert lines[0]["shares"] == 100.0 and lines[0]["exec_id"] == "00025b45.1" and lines[1]["commission"] == 1.02
+
+
+def test_no_entries_without_real_time_prices(tmp_files, caplog):
+    b = FakeTrader(slots=1)
+    b.delayed = {"ORCL", "AAPL"}
+    write_sug(tmp_files, "ORCL")
+    b.barsets["ORCL"] = make_bars(T0, drift=0.001)               # confirmed, but prices are delayed
+    b.barsets["AAPL"] = make_bars(T0, drift=-0.0005, recent_vol=2500)
+    with caplog.at_level("WARNING"):
+        b.cycle()
+    assert b.orders == [] and b.state["open"] == {} and len(b.state["pending"]) == 1
+    assert "NOT opening ORCL" in caplog.text and "real-time" in caplog.text
+    b.clock += dt.timedelta(minutes=31)                          # still delayed when the suggestion expires
+    b.cycle()
+    d = [json.loads(x) for x in (tmp_files / "pattern_decisions.jsonl").read_text().splitlines()]
+    assert d[-1]["outcome"] == "expired" and "no real-time prices" in d[-1]["why"]
+
+
+def test_entry_goes_ahead_once_prices_are_real_time(tmp_files):
+    b = FakeTrader()
+    b.delayed = {"ORCL"}
+    write_sug(tmp_files, "ORCL")
+    b.barsets["ORCL"] = make_bars(T0, drift=0.001)
+    b.cycle()
+    assert b.orders == []
+    b.delayed = set()
+    b.clock += dt.timedelta(minutes=1)
+    b.barsets["ORCL"] = make_bars(b.clock, drift=0.001)
+    b.cycle()
+    assert b.orders == [("ORCL", "BUY", 1000, "rth")] and "ORCL" not in b.blocked
+
+
+def test_open_positions_still_exit_on_delayed_prices(tmp_files):
+    b = FakeTrader()
+    b.state["open"]["NVDA"] = {"side": 1, "qty": 10, "entry": 100.0, "opened": T0.isoformat(), "source": "news"}
+    b.broker["NVDA"] = (10, 100.0)
+    b.delayed = {"NVDA"}
+    b.px["NVDA"] = 97.0                                          # past the 2% stop
+    b.cycle()
+    assert b.orders == [("NVDA", "SELL", 10, "rth")] and "NVDA" not in b.state["open"]
+
+
+def test_position_closed_by_hand_is_recorded_at_its_fill_price(tmp_files):
+    b = FakeTrader()
+    b.state["open"]["NVDA"] = {"side": 1, "qty": 10, "entry": 100.0, "opened": T0.isoformat(), "source": "news"}
+    b.outside = (103.0, 10)                                     # the user sold 10 @ 103 in TWS; IBKR now shows 0
+    b.cycle()
+    assert "NVDA" not in b.state["open"] and b.orders == [] and "NVDA" in b.state["traded_today"]
+    rows = list(csv.DictReader((tmp_files / "pattern_trades_log.csv").open()))
+    assert rows[-1]["exit_reason"] == "closed outside the bot" and float(rows[-1]["pnl_usd"]) == 30.0
+    assert b.state["realized_today"] == 30.0
+    led = [json.loads(x) for x in (tmp_files / "orders.jsonl").read_text().splitlines()]
+    assert [e["event"] for e in led] == ["position_forgotten", "outside_close"] and led[-1]["price"] == 103.0
+
+
+def test_hand_close_without_a_fill_uses_current_price_and_partial_close(tmp_files):
+    b = FakeTrader()
+    b.state["open"]["AMD"] = {"side": -1, "qty": 10, "entry": 100.0, "opened": T0.isoformat(), "source": "news"}
+    b.broker["AMD"] = (-4, 100.0)                               # 6 of 10 bought back by hand
+    b.px["AMD"] = 99.0
+    b.cycle()
+    assert b.state["open"]["AMD"]["qty"] == 4 and b.orders == []
+    rows = list(csv.DictReader((tmp_files / "pattern_trades_log.csv").open()))
+    assert rows[-1]["qty"] == "6" and "price approx" in rows[-1]["exit_reason"] and float(rows[-1]["pnl_usd"]) == 6.0

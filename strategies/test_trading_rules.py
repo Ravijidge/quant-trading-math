@@ -2,6 +2,7 @@
 import datetime as dt
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent))
 import trading_rules as R  # noqa: E402
@@ -39,3 +40,40 @@ def test_watchlist_file(tmp_path):
     assert R.load_watchlist(tmp_path / "missing.txt") == R.DEFAULT_WATCHLIST
     f.write_text("# only comments\n")
     assert R.load_watchlist(f) == R.DEFAULT_WATCHLIST
+
+
+class _Event:
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, h):
+        self.handlers.append(h)
+        return self
+
+    def __isub__(self, h):
+        self.handlers.remove(h)
+        return self
+
+
+class _QuoteIB:
+    def __init__(self, price=100.0, kind=1, warn=None):
+        self.errorEvent, self.price, self.kind, self.warn = _Event(), price, kind, warn
+
+    def reqTickers(self, c):
+        if self.warn:
+            for h in list(self.errorEvent.handlers):
+                h(1, self.warn, "Requested market data is not subscribed", c)
+        return [SimpleNamespace(marketPrice=lambda: self.price, close=99.0, marketDataType=self.kind)]
+
+
+def test_live_quote_spots_delayed_and_frozen_prices():
+    c = SimpleNamespace(conId=5)
+    assert R.live_quote(_QuoteIB(), c) == (100.0, True, "")
+    px, ok, why = R.live_quote(_QuoteIB(warn=10167), c)
+    assert px == 100.0 and not ok and "10167" in why
+    assert R.live_quote(_QuoteIB(kind=3), c)[1:] == (False, "delayed prices")
+    assert R.live_quote(_QuoteIB(kind=2), c)[1] is False
+    assert R.live_quote(_QuoteIB(price=float("nan")), c)[0] == 99.0     # falls back to the close
+    ib = _QuoteIB(warn=10167)
+    R.live_quote(ib, c)
+    assert ib.errorEvent.handlers == []                                  # listener removed afterwards

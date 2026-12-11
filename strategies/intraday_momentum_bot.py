@@ -45,6 +45,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).parent))
 import news_filter  # noqa: E402
 import paths  # noqa: E402
+from trading_rules import live_quote, outside_fill_price  # noqa: E402
 
 NY = ZoneInfo("America/New_York")
 SYMBOL = "QQQ"
@@ -111,6 +112,16 @@ class Bot:
         self.ib.reqMarketDataType(3)  # real-time if subscribed, otherwise delayed
         log.info("connected to %s (%s)%s", self.acct, "TRADING" if self.args.trade else "DRY RUN",
                  f", news filter: {getattr(self.args, 'llm', 'claude')}" if getattr(self.args, "news_filter", False) else "")
+        ok, why = self.realtime()
+        log.info("real-time QQQ prices: %s", "YES" if ok else f"NO ({why}) -- the 15:00 entry is skipped unless this changes")
+
+    def realtime(self):
+        """(True, "") when IBKR sends QQQ prices in real time. The entry needs it. Never raises."""
+        try:
+            _, ok, why = live_quote(self.ib, self.contract)
+            return ok, why
+        except Exception as e:
+            return False, f"could not check ({e})"
 
     def now(self):
         return dt.datetime.now(NY)
@@ -235,10 +246,47 @@ class Bot:
                         "with its close order pending -> resuming today's trade" if self.pending_moc is not None
                         else "without a close order -> will be sold in regular hours")
 
+    def outside_fill(self, action):
+        """(price, shares) of today's QQQ fills this bot didn't place (a manual trade)."""
+        return outside_fill_price(self.ib, SYMBOL, action, None, own_ref="intraday_momentum")
+
+    def outside_change(self, s, qty, pos, moc, row):
+        """The QQQ position changed outside the bot (closed by hand). Returns the exit price if our trade is over,
+        else None after re-sizing the close order to what is left."""
+        self.cancel(moc)                                   # a close order for shares that are gone would OPEN a position
+        self.ib.sleep(2)
+        if pos and (pos > 0) == (s > 0) and abs(pos) < qty:
+            closed = qty - abs(pos)
+            px, _ = self.outside_fill("SELL" if s > 0 else "BUY")
+            log.warning("%d of %d %s closed outside the bot%s; close order re-sized to %d", closed, qty, SYMBOL,
+                        f" @ {px:.2f}" if px else "", abs(pos))
+            row["note"] = (row["note"] + f" {closed} closed outside the bot" + (f" @ {px:.2f}" if px else "")).strip()
+            self.active_moc, self.active_qty = self.order("SELL" if s > 0 else "BUY", abs(pos), "MOC"), abs(pos)
+            return None
+        self.hands_off = True                              # whatever QQQ is held now is the user's: leave it alone
+        px, _ = self.outside_fill("SELL" if s > 0 else "BUY")
+        if px is None:
+            px = self.last_price()
+            row["note"] = (row["note"] + " closed outside the bot (price approx)").strip()
+        else:
+            row["note"] = (row["note"] + " closed outside the bot").strip()
+        log.warning("%s position closed outside the bot (now %+d) -> close order cancelled, exit %s; "
+                    "the bot leaves QQQ alone for the rest of today", SYMBOL, pos, px)
+        return px
+
     def guard(self, s, entry, qty, nl, moc, at, row):
-        """Safety stop until the MOC cut-off. Returns the exit price if it fired, else None."""
+        """Safety stop until the MOC cut-off. Returns the exit price if it fired, else None.
+        Also notices a position closed by hand. self.active_moc / active_qty hold the live close order and size."""
+        self.active_moc, self.active_qty = moc, qty
         while self.now() < at(MOC_CUTOFF_T):
             self.ib.sleep(30)
+            pos = self.position()
+            if pos != s * self.active_qty:
+                exit_px = self.outside_change(s, self.active_qty, pos, self.active_moc, row)
+                if exit_px is not None or self.hands_off:
+                    return exit_px
+                continue
+            moc, qty = self.active_moc, self.active_qty
             p = self.last_price()
             if p and s * (p / entry - 1) * qty * entry < -MAX_LOSS * nl:
                 log.warning("safety stop hit at %.2f", p)
@@ -257,10 +305,12 @@ class Bot:
                "plain_pnl_usd": 0.0, "note": "resumed after restart"}
         log.info("%s: resumed %s %d @ %s, close order kept", day, "LONG" if s > 0 else "SHORT", qty, entry)
         row["exit"] = self.guard(s, entry, qty, nl, moc, at, row)
+        moc, qty = self.active_moc, self.active_qty
+        row["qty"] = row["full_qty"] = qty
         self.wait_until(at(CHECK_T))
         if row["exit"] is None and moc.orderStatus.status == "Filled":
             row["exit"] = float(moc.orderStatus.avgFillPrice)
-        if self.position():
+        if self.position() and not self.hands_off:
             row["note"] += " position not flat after close!"
             self.flatten("not flat after close")
         if entry and row["exit"]:
@@ -294,6 +344,7 @@ class Bot:
             return self.wait_until(tomorrow)
 
         at = lambda t: dt.datetime.combine(day, t, NY)
+        self.hands_off = False                            # set when the position is closed by hand
         moc, self.pending_moc = getattr(self, "pending_moc", None), None
         if moc is not None and self.position():
             self.resume(day, at, moc)
@@ -335,7 +386,11 @@ class Bot:
             row["full_qty"], row["qty"] = full, qty
             side, exit_side = ("BUY", "SELL") if s > 0 else ("SELL", "BUY")
             moc = None
-            if self.args.trade and qty > 0:
+            live, why = self.realtime() if (self.args.trade and qty > 0) else (True, "")
+            if not live:
+                log.warning("%s: NOT entering %s %d QQQ: %s -- trades need real-time prices", day, side, qty, why)
+                row["note"] = f"no real-time prices ({why}); not traded"
+            if self.args.trade and qty > 0 and live:
                 entry = self.wait_fill(self.order(side, qty))
                 if entry is None:
                     row["note"] = "entry not filled in 60s"
@@ -345,6 +400,8 @@ class Bot:
                     row["entry"] = entry
                     moc = self.order(exit_side, qty, "MOC")
                     row["exit"] = self.guard(s, entry, qty, nl, moc, at, row)
+                    moc, qty = self.active_moc, self.active_qty
+                    row["qty"] = qty
             else:
                 # no order (dry run, news filter said avoid, or 0 shares): track the hypothetical trade at the 15:00 price
                 row["entry"] = px
@@ -356,7 +413,7 @@ class Bot:
                 row["exit"] = float(moc.orderStatus.avgFillPrice)
             if row["exit"] is None and row["entry"]:
                 row["exit"] = self.price_at(at(dt.time(16, 0)))  # no live MOC fill: use the 16:00 close
-            if self.position():
+            if self.position() and not self.hands_off:
                 row["note"] += " position not flat after close!"
                 self.flatten("not flat after close")
             if row["entry"] and row["exit"]:
