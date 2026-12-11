@@ -62,6 +62,7 @@ The bots use it for VWAP (Level 9), the regime model (Level 10 hidden Markov mod
 |---|---|---|---|---|
 | **`news_suggester.py`** | Nothing (writes suggestions) | Every `CHECK_MINUTES` (default 5): new headlines for the watchlist, your holdings and market news. The AI names the stock and rates direction, impact and confidence; rules turn that into BUY / SELL / EXIT. For BUY / SELL, a second AI call sets the **entry price limit** from the price data. | Yes | `start_suggester.bat` |
 | **`pattern_trader.py`** | Watchlist / suggested stocks | Acts on suggestions only when the 1-minute chart confirms (price on the right side of VWAP, 15-minute move, at least 1.5x volume) and within the AI's price limit. Also takes **pattern-only** trades on a stricter pattern (2x volume, at least 0.3% move) in up to `PATTERN_SLOTS` slots; news has priority. | No | `start_pattern_trader.bat` |
+| `pattern_trader.py --strategy reversion` | Watchlist | **VWAP mean reversion** instead of momentum: fades a calm move that stretched far from the session VWAP (at least 2 standard deviations and 0.4%, volume under 2x normal, last bar turning back), only 10:00–15:30 ET, and skips stocks with a rated headline in the last hour. Exits at VWAP, a 1% stop, 60 minutes, or 15:55 ET. Run it **instead of** the momentum pattern trader. Rules in `vwap_reversion.py`. | No | `start_vwap_reversion.bat` |
 | `intraday_momentum_bot.py` | QQQ, one trade a day | Morning direction at 10:00 ET decides long or short; enters at 15:00 ET and exits at the 16:00 close. An optional AI news filter can halve or skip the day. | Optional (1 call/day) | `start_intraday_bot.bat` |
 | `regime_bot.py` | SPY, daily | Hidden Markov model (qtmath Level 10): hold SPY in calm markets, cash in turbulent ones. | No | `run_bot.bat` |
 | `rsi2_bot.py` | VOO, daily | RSI-2 mean reversion on SPY: buy sharp dips in an uptrend, sell on the bounce. | No | `run_bot.bat` |
@@ -79,6 +80,16 @@ setups at once. The QQQ bot can technically run beside the pair, because they tr
 ### Safety features
 
 - **Paper only:** refuses any account whose ID doesn't start with `DU`.
+- **Real-time prices only for new trades:** the pattern trader and the QQQ bot open a trade only when IBKR
+  sends that stock's prices in real time. On delayed prices (Warning 10167) they skip the entry and say why in
+  the log and records; open positions are still managed and closed.
+- **You can close positions by hand** (TWS, the app, Client Portal). The pattern trader notices within a minute,
+  writes the trade to `pattern_trades_log.csv` and `orders.jsonl` at IBKR's actual fill price (marked "closed
+  outside the bot"), counts it in realized P&L and doesn't re-enter that stock the same day; a partial close is
+  recorded and the rest stays managed. The QQQ bot cancels its market-on-close order (which would otherwise open
+  a new position), records the exit and leaves QQQ alone for the rest of the day; after a partial close it
+  re-sizes the close order. Don't close QQQ by hand after 15:49 ET (1:19 AM IST): the close order can't be
+  cancelled then, so the bot will flatten the reverse position it opens at 16:05 ET.
 - **IBKR is the source of truth:** the bot checks its positions against IBKR at startup and every minute, adopts
   positions it didn't know about, forgets ones that are gone, and never sends an exit for a position that no
   longer exists.
@@ -120,6 +131,14 @@ setups at once. The QQQ bot can technically run beside the pair, because they tr
 ```powershell
 .\strategies\start_suggester.bat         # window 1: news -> suggestions (AI)
 .\strategies\start_pattern_trader.bat    # window 2: suggestions + patterns -> paper trades
+#   or, instead of window 2:
+.\strategies\start_vwap_reversion.bat    # window 2: VWAP mean reversion (news only blocks fading)
+```
+
+Backtest the reversion strategy first (read-only, no orders; 1-minute bars are saved in `strategies/data/`):
+
+```powershell
+.\strategies\backtest_vwap_reversion.bat  # last 20 trading days of the watchlist, several stretch levels
 ```
 
 Stop any bot with **Ctrl+C**. Restarting is safe: the bot resumes its positions from IBKR.
@@ -173,7 +192,7 @@ all "no evidence of edge". The news bots can only be judged by forward paper tra
 
 ```powershell
 python -m pytest tests -q        # qtmath library: 226 tests
-python -m pytest strategies -q   # bots and rules: 74 tests (fake IBKR, fake AI, no network)
+python -m pytest strategies -q   # bots and rules: 96 tests (fake IBKR, fake AI, no network)
 ```
 
 ## Credits and license
