@@ -1,5 +1,32 @@
+# ---- Python
 *.egg-info/
 .pytest_cache/
 .venv/
 __pycache__/
 build/
+dist/
+*.pyc
+
+# ---- Secrets: API keys (ANTHROPIC_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY, ...)
+.env
+.env.*
+!.env.example
+
+# ---- Bot runtime files (strategies/paths.py)
+# logs: activity diaries, rewritten constantly
+strategies/logs/
+*.log
+# state: bot memory between restarts, only meaningful on this machine
+strategies/state/
+*.tmp
+# records: the SOURCE OF TRUTH (suggestions, AI ratings, orders, trades, P&L). Kept out of git because they hold
+# your paper account ID and full trading activity and change every minute. Back them up separately.
+# To version them anyway (private repo only), delete the next line.
+strategies/records/
+
+# ---- Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

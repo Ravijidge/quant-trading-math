@@ -1,0 +1,30 @@
+# Watchlist for news_trader_bot.py
+# One ticker per line. Anything after # is a comment. Blank lines are ignored.
+# Restart the news bot after editing. QQQ is always ignored (it belongs to the QQQ bot).
+
+# Big tech
+AAPL    # Apple
+MSFT    # Microsoft
+NVDA    # Nvidia
+AMZN    # Amazon
+GOOGL   # Alphabet (Google)
+META    # Meta Platforms
+AVGO    # Broadcom
+TSLA    # Tesla
+
+# Semiconductors
+AMD     # Advanced Micro Devices
+TSM     # Taiwan Semiconductor (TSMC)
+ASML    # ASML
+QCOM    # Qualcomm
+MU      # Micron
+INTC    # Intel
+ARM     # Arm Holdings
+AMAT    # Applied Materials
+
+# Cybersecurity
+PANW    # Palo Alto Networks
+CRWD    # CrowdStrike
+FTNT    # Fortinet
+ZS      # Zscaler
+NET     # Cloudflare
