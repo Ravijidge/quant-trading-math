@@ -235,6 +235,14 @@ def test_news_filter_sizes_trade(tmp_path, monkeypatch, rating, qty_frac, note):
     assert json.loads((tmp_path / "news_log.jsonl").read_text())["rating"] == rating
 
 
+try:
+    import google.genai  # noqa: F401  (optional: only needed for the Gemini provider)
+    HAVE_GENAI = True
+except ImportError:
+    HAVE_GENAI = False
+needs_genai = pytest.mark.skipif(not HAVE_GENAI, reason="optional google-genai not installed (pip install google-genai)")
+
+
 class FakeGemini:
     """errors: list of exceptions raised by successive calls (None = succeed)."""
     def __init__(self, text=None, exc=None, errors=None):
@@ -250,6 +258,7 @@ class FakeGemini:
         return SimpleNamespace(text=self.text)
 
 
+@needs_genai
 def test_gemini_provider(tmp_path, monkeypatch):
     g = FakeGemini('{"rating": "cautious", "confidence": 0.6, "reason": "Fed speaker", "key_headlines": []}')
     v = N.rate_day(HEADS, 1, "key", client=g, provider="gemini")
@@ -269,6 +278,7 @@ GOOD = '{"rating": "avoid", "confidence": 0.9, "reason": "Fed", "key_headlines":
 BUSY = RuntimeError("503 UNAVAILABLE. This model is currently experiencing high demand.")
 
 
+@needs_genai
 def test_gemini_retries_then_succeeds():
     waits = []
     g = FakeGemini(GOOD, errors=[BUSY, BUSY, None])
@@ -276,6 +286,7 @@ def test_gemini_retries_then_succeeds():
     assert v["rating"] == "avoid" and v["model"] == N.GEMINI_MODEL and waits == [5, 20] and len(g.calls) == 3
 
 
+@needs_genai
 def test_gemini_falls_back_to_lighter_model():
     g = FakeGemini(GOOD, errors=[BUSY, BUSY, BUSY, None])
     v = N.rate_day(HEADS, 1, "key", client=g, provider="gemini", sleep=lambda s: None)
@@ -283,6 +294,7 @@ def test_gemini_falls_back_to_lighter_model():
     assert [c["model"] for c in g.calls] == [N.GEMINI_MODEL] * 3 + [N.GEMINI_FALLBACK]
 
 
+@needs_genai
 def test_gemini_all_busy_or_billing_fails_safe():
     g = FakeGemini(GOOD, exc=BUSY)
     v = N.rate_day(HEADS, 1, "key", client=g, provider="gemini", sleep=lambda s: None)
