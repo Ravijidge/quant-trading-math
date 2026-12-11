@@ -14,7 +14,7 @@ authors = [{name = "51bodila"}]
 keywords = ["quant", "trading", "finance", "math", "black-scholes", "kelly", "sharpe", "backtesting", "mcp", "claude", "cursor"]
 
 [project.optional-dependencies]
-dev = ["pytest>=7"]
+dev = ["pytest>=7", "ib_async"]
 
 [project.scripts]
 qtmath-mcp = "qtmath.mcp_server:main"
