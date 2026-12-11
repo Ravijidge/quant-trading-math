@@ -28,4 +28,4 @@ Website = "https://quant-trading-math.fullist.dev"
 packages = ["qtmath"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "strategies"]
