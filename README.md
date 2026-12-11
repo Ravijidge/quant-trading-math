@@ -1,188 +1,184 @@
-<div align="center">
+# Quant Trading Math + Paper-Trading Bots
 
-<a href="https://github.com/51bodila/quant-trading-math">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
-    <img alt="Quant Trading Math: the math behind trading bots. 10 levels, 50 formulas, tested Python for any trading system" src="assets/banner-light.png" width="100%">
-  </picture>
-</a>
+This project has two parts:
 
-<br/>
+1. **`qtmath`, the math library (original project).** It covers the core math behind quant trading: 10 levels,
+   50 formulas, 152 tested Python functions, a strategy checker (`qtmath-check`) and an MCP server.
+   Written by **51bodila** under the MIT license. Its full original README is in
+   **[README_qtmath.md](README_qtmath.md)**.
+2. **`strategies/`, my algorithms and trading bots (added on top).** These are backtests and bots that trade an
+   **Interactive Brokers paper account** through IB Gateway. Some use an AI model (LLM) to read news, and all
+   trading decisions are made by plain, testable code.
 
-[![Tests](https://github.com/51bodila/quant-trading-math/actions/workflows/tests.yml/badge.svg)](https://github.com/51bodila/quant-trading-math/actions/workflows/tests.yml)
-[![Stars](https://img.shields.io/github/stars/51bodila/quant-trading-math?style=flat-square&logo=github&color=2563eb)](https://github.com/51bodila/quant-trading-math/stargazers)
-![Formulas](https://img.shields.io/badge/formulas-50-2563eb?style=flat-square)
-![Functions](https://img.shields.io/badge/python_functions-152-2563eb?style=flat-square&logo=python&logoColor=white)
-![MCP](https://img.shields.io/badge/MCP-150_tools-2563eb?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-226_passing-1a7f37?style=flat-square)
-![Deps](https://img.shields.io/badge/deps-numpy_+_scipy-1F1E1D?style=flat-square)
-[![License](https://img.shields.io/badge/license-MIT-1F1E1D?style=flat-square)](LICENSE)
-
-[![Follow @51bodila](https://img.shields.io/badge/Follow-@51bodila-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/intent/follow?screen_name=51bodila)
-[![Interactive sheet](https://img.shields.io/badge/Interactive_sheet-quant--trading--math.fullist.dev-2563eb?style=for-the-badge)](https://quant-trading-math.fullist.dev)
-
-</div>
+> **Paper trading only, and an experiment.** Every bot refuses to run unless the connected IBKR account is a
+> paper account (ID starting with `DU`). None of these strategies has shown a proven edge yet: the backtests
+> below are short, and the AI news ideas can't be backtested honestly. Nothing here is financial advice.
 
 ---
 
-## ⚡ What is this?
+## How the pieces fit
 
-**The core math behind quant trading bots, in one repo.** 10 levels, 50 formulas. For every formula you get:
-
-- 🧠 **What it means**, in one plain sentence
-- 💰 **Where it makes money**, with the arithmetic worked step by step
-- 🎯 **How interviews test it**, with the answer hidden until you click
-- 🐍 **A tested Python function** you can import into any trading system, backtester or bot
-
-Every number on the sheet is reproduced by a unit test. **226 tests, 152 functions, numpy + scipy only.**
-
-🔌 **New: plug it into Claude, Cursor or Codex as an MCP server.** Your AI stops doing quant math in its head and calls 150 tested functions instead. [Set it up in 1 minute ↓](#-plug-it-into-your-ai-mcp)
-
-## 🚀 Install
-
-```bash
-pip install git+https://github.com/51bodila/quant-trading-math
+```mermaid
+flowchart LR
+    IB[(IB Gateway<br/>paper account)] -- news headlines --> SUG[news_suggester.py<br/>AI rates news]
+    SUG -- BUY / SELL / EXIT<br/>+ AI entry limit --> REC[(records/<br/>suggestions.jsonl)]
+    REC --> PT[pattern_trader.py<br/>pure code]
+    IB -- prices, 1-min bars --> PT
+    PT -- paper orders --> IB
+    PT --> LOG[(records/<br/>orders, trades, P&L)]
+    QM[qtmath library] -. VWAP, Sharpe,<br/>backtest checks .-> PT
 ```
+
+| Part | Who wrote it | Where |
+|---|---|---|
+| Math library, tests, level guides, MCP server, `qtmath-check` | Original author (51bodila) | `qtmath/`, `tests/`, `levels/`, `data/`, `examples/`, `skills/`, `README_qtmath.md` |
+| Strategies, backtests, bots, records | Added in this project | `strategies/` |
+
+---
+
+## Part 1: the `qtmath` library (original)
 
 ```python
 import qtmath as qm
-
-qm.kelly_fraction(p=0.55, b=1.0)                              # 0.10   bet 10% at even odds with a 55% edge
-qm.black_scholes_call(S=100, K=100, r=0.05, sigma=0.2, T=1)  # 10.45  the classic call price
-qm.sharpe_t_stat(0.2, 36)                                     # 1.2    monthly Sharpe 0.2 over 3 years is NOT significant
-qm.prob_at_least_one_false_win(20)                            # 0.64   20 backtests at 5%: 64% chance of a fake winner
-qm.parametric_var(sigma=0.02, value=1_000_000)                # 32897  one-day 95% VaR on $1M with 2% daily vol
-qm.research.expected_max_sharpe(50, 0.5)                      # 1.14   the best of 50 random strategies "looks" this good
+qm.kelly_fraction(p=0.55, b=1.0)                               # 0.10
+qm.black_scholes_call(S=100, K=100, r=0.05, sigma=0.2, T=1)    # 10.45
+qm.sharpe_t_stat(0.2, 36)                                      # 1.2
 ```
 
-Every level is also a submodule: `qm.probability`, `qm.statistics`, `qm.linear_algebra`, `qm.optimization`, `qm.time_series`, `qm.stochastic`, `qm.derivatives`, `qm.risk`, `qm.microstructure`, `qm.research`.
+```powershell
+qtmath-check my_returns.csv --trials 50    # is this strategy's Sharpe real, or luck?
+```
+
+The bots use it for VWAP (Level 9), the regime model (Level 10 hidden Markov model), backtest bias checks and
+`qtmath-check` scoring. Details, formulas and the MCP setup are in **[README_qtmath.md](README_qtmath.md)**.
 
 ---
 
-## ✅ Check your strategy in one command
+## Part 2: my algorithms and bots (`strategies/`)
 
-The formulas are only worth something when you apply them to your own numbers. Give `qtmath-check` the daily returns of your bot or backtest (a CSV with one column) and it runs the Level 2, 8 and 10 math on them:
+### The bots
 
-```bash
-qtmath-check my_returns.csv                 # you tested one idea
-qtmath-check my_returns.csv --trials 50     # you picked the best of 50 backtests
-```
+| Bot | Trades | How it decides | Uses AI? | Launcher |
+|---|---|---|---|---|
+| **`news_suggester.py`** | Nothing (writes suggestions) | Every `CHECK_MINUTES` (default 5): new headlines for the watchlist, your holdings and market news. The AI names the stock and rates direction, impact and confidence; rules turn that into BUY / SELL / EXIT. For BUY / SELL, a second AI call sets the **entry price limit** from the price data. | Yes | `start_suggester.bat` |
+| **`pattern_trader.py`** | Watchlist / suggested stocks | Acts on suggestions only when the 1-minute chart confirms (price on the right side of VWAP, 15-minute move, at least 1.5x volume) and within the AI's price limit. Also takes **pattern-only** trades on a stricter pattern (2x volume, at least 0.3% move) in up to `PATTERN_SLOTS` slots; news has priority. | No | `start_pattern_trader.bat` |
+| `intraday_momentum_bot.py` | QQQ, one trade a day | Morning direction at 10:00 ET decides long or short; enters at 15:00 ET and exits at the 16:00 close. An optional AI news filter can halve or skip the day. | Optional (1 call/day) | `start_intraday_bot.bat` |
+| `regime_bot.py` | SPY, daily | Hidden Markov model (qtmath Level 10): hold SPY in calm markets, cash in turbulent ones. | No | `run_bot.bat` |
+| `rsi2_bot.py` | VOO, daily | RSI-2 mean reversion on SPY: buy sharp dips in an uptrend, sell on the bounce. | No | `run_bot.bat` |
 
-You get: is the Sharpe significant, the Probabilistic and Deflated Sharpe (how much of it is luck after all the ideas you tried), how many years of data you need before it counts, max drawdown and time under water, VaR and ES, Kelly size, and one verdict: **edge looks real**, **promising but unproven** or **no evidence of edge**, with the reasons in plain English. Same strategy, same Sharpe 1.18: one idea tested → *promising but unproven*; best of 50 → *no evidence of edge*. [Full example →](examples/check_my_strategy.md)
+The **suggester + pattern trader** pair is the main setup. Run it **or** one of the other bots, not several
+setups at once. The QQQ bot can technically run beside the pair, because they trade different instruments.
 
-In Claude or Cursor with the MCP server connected, just say: *"check my strategy, here are my daily returns, I tried about 20 variations"*.
+### Rules every news-pair trade follows (`trading_rules.py`)
 
-It is a statistical check, not proof: it cannot see look-ahead bias, trading costs you forgot or a regime change.
+- 10% of the account per trade, at most 3 open positions, one entry per stock per day, never QQQ
+- exits at a **-2% stop**, a **+4% target**, or after **2 hours**, whichever comes first
+- everything closed by **19:50 New York time** (before the exchange's daily 20:00-21:00 break) and before the weekend
+- markets traded: US stocks, all 23 trading hours (Nasdaq 23/5); holidays and half-days respected
+
+### Safety features
+
+- **Paper only:** refuses any account whose ID doesn't start with `DU`.
+- **IBKR is the source of truth:** the bot checks its positions against IBKR at startup and every minute, adopts
+  positions it didn't know about, forgets ones that are gone, and never sends an exit for a position that no
+  longer exists.
+- **Partial fills** are tracked with the real share count; a partial exit retries the rest the next minute.
+- **The AI never places orders.** It only rates news and suggests a price limit. Code checks every AI answer;
+  if the AI fails or answers unclearly, there's no trade.
+- **Crash recovery:** an unexpected error is logged, memory is saved, IBKR is re-checked, and the bot carries on.
+- **Data outages:** if IBKR's data service stops answering, the bots skip that minute and retry, without piling up
+  60-second timeouts.
 
 ---
 
-## 🔌 Plug it into your AI (MCP)
+## Setup (Windows)
 
-LLMs are bad at arithmetic. Ask one for an option price or a Kelly size and it guesses. Connect this repo as an **MCP server** and Claude, Cursor or Codex calls the tested function instead: **150 tools**, one per function, each with the formula, units and an example in its description. No API keys, no extra dependencies.
+**You need:** Python 3.10+, an IBKR account with a **paper trading** login, and **IB Gateway**.
 
-**1. Install** (once)
+1. **IB Gateway:** log in with your **paper** username, then:
+   - Configure → Settings → API → Settings: socket port **4002**, untick **Read-Only API**
+   - Global Configuration → API → **News Configuration**: enable the free providers **BRFG**, **BRFUPDN**, **DJNL**
+   - Optional, for real-time prices: in Client Portal (live login), Settings → Account Settings → Paper Trading
+     Account → share real-time market data with the paper account
+2. **Python environment** (in the project folder):
+   ```powershell
+   python -m venv .venv
+   .venv\Scripts\activate
+   pip install -e ".[dev]" ib_async
+   pip install anthropic google-genai     # only if you use Claude or Gemini
+   ```
+3. **AI key:** copy `.env.example` to `.env` and fill in the key for the LLM you use. **OpenRouter** (free
+   models) is the default; Claude, Gemini, Groq, Hugging Face and a local Ollama model also work. `.env` is in
+   `.gitignore`.
+4. **Check news and AI work** (places no orders):
+   ```powershell
+   python strategies\check_news.py --rate --llm openrouter
+   ```
 
-```bash
-pip install git+https://github.com/51bodila/quant-trading-math
+## Running
+
+```powershell
+.\strategies\start_suggester.bat         # window 1: news -> suggestions (AI)
+.\strategies\start_pattern_trader.bat    # window 2: suggestions + patterns -> paper trades
 ```
 
-**2. Connect your AI**
+Stop any bot with **Ctrl+C**. Restarting is safe: the bot resumes its positions from IBKR.
 
-| App | How |
+### Settings
+
+| Setting | Where | Default |
+|---|---|---|
+| Stocks to watch | `strategies/watchlist.txt` (one ticker per line) | 21: big tech, semiconductors, cybersecurity |
+| Which LLM | `set LLM=` in `start_suggester.bat` / `start_intraday_bot.bat` | `openrouter` |
+| Pinned AI model | `NEWS_LLM_MODEL=` in `.env` | provider default |
+| News check interval | `set CHECK_MINUTES=` in `start_suggester.bat` | 5 |
+| Pattern-only slots | `set PATTERN_SLOTS=` in `start_pattern_trader.bat` (0 = off) | 1 |
+| Size, stops, targets, hold time | `strategies/trading_rules.py` | 10%, -2%, +4%, 2 h |
+
+Restart the bot after changing a setting.
+
+---
+
+## Records: the source of truth
+
+| Folder | Contents |
 |---|---|
-| **Claude Code** | `claude mcp add quant-math -- qtmath-mcp` |
-| **Codex CLI** | `codex mcp add quant-math -- qtmath-mcp` |
-| **Claude Desktop** | Settings → Developer → Edit Config, add the JSON below, restart |
-| **Cursor** | Settings → MCP → Add new MCP server, or put the JSON below in `~/.cursor/mcp.json` |
-
-```json
-{
-  "mcpServers": {
-    "quant-math": { "command": "qtmath-mcp" }
-  }
-}
-```
-
-**3. Ask in plain words**
-
-```text
-Price a 1-year at-the-money call: spot 100, strike 100, rate 5%, vol 20%. Then its delta,
-and the Kelly size for a 55% win rate at even odds.
-```
-
-The AI calls `black_scholes_call` → **10.45**, `delta` → **0.637**, `kelly_bet_fraction` → **0.10**, then explains them. Every one of those numbers is pinned by a unit test.
-
-> `qtmath-mcp` not found? Use the full path to Python instead: `"command": "python", "args": ["-m", "qtmath.mcp_server"]`.
+| **`strategies/records/`** | **Keep these.** `suggestions.jsonl` (every suggestion with its AI price limit), `suggester_ratings.jsonl` (every headline the AI rated), `pattern_decisions.jsonl` (what happened to each suggestion and why), **`orders.jsonl`** (every order, fill, commission, cancel and final status, timestamped), `pattern_trades_log.csv` (closed trades with P&L, labelled `news` or `pattern-only`), `pnl_log.csv` (positions and P&L after every run), and the other bots' trade records |
+| `strategies/logs/` | Activity diaries (`*.log`). Safe to delete. |
+| `strategies/state/` | Bot memory between restarts. Delete only with the bot stopped. |
 
 ---
 
-## 🗺️ The 10 levels
+## Research results (honest summary)
 
-<p align="center">
-  <img src="assets/quant-math-sheet.png" alt="The entire quant theory on one sheet: 10 levels and 50 formulas" width="460">
-</p>
+All tested on data the strategy wasn't fitted on, with trading costs. Full tables are in
+[strategies/README.md](strategies/README.md).
 
-| Level | What it answers | The 5 formulas | Code |
-|:-:|---|---|---|
-| **[1 · Probability](levels/01-probability/README.md)** | *the language of uncertainty* | Bayes' rule · linearity of expectation · variance · total expectation · key distributions | [`level01_probability.py`](qtmath/level01_probability.py) |
-| **[2 · Statistics](levels/02-statistics/README.md)** | *is it real or is it noise?* | standard error · t-stat of a Sharpe · OLS · correlation and R² · multiple testing | [`level02_statistics.py`](qtmath/level02_statistics.py) |
-| **[3 · Linear algebra](levels/03-linear-algebra/README.md)** | *how everything moves together* | covariance matrix · portfolio variance · eigenvalues and PCA · inverse and conditioning · shrinkage | [`level03_linear_algebra.py`](qtmath/level03_linear_algebra.py) |
-| **[4 · Calculus & optimization](levels/04-calculus-optimization/README.md)** | *find the best decision* | Taylor · gradient descent · Lagrange · mean-variance weights · convexity and Jensen | [`level04_calculus_optimization.py`](qtmath/level04_calculus_optimization.py) |
-| **[5 · Time series](levels/05-time-series/README.md)** | *markets have memory, sometimes* | log returns · autocorrelation · ADF · cointegration and half-life · GARCH(1,1) | [`level05_time_series.py`](qtmath/level05_time_series.py) |
-| **[6 · Stochastic calculus](levels/06-stochastic-calculus/README.md)** | *the math of random paths* | random walk · Brownian motion · GBM · Itô's lemma · gambler's ruin | [`level06_stochastic_calculus.py`](qtmath/level06_stochastic_calculus.py) |
-| **[7 · Derivatives](levels/07-derivatives/README.md)** | *pricing the future* | Black-Scholes · put-call parity · the Greeks · implied vol · gamma P&L | [`level07_derivatives.py`](qtmath/level07_derivatives.py) |
-| **[8 · Portfolio & risk](levels/08-portfolio-risk/README.md)** | *how much to bet, how much you can lose* | CAPM · Fama-French · Sharpe · Kelly · VaR, ES and drawdown | [`level08_portfolio_risk.py`](qtmath/level08_portfolio_risk.py) |
-| **[9 · Microstructure & execution](levels/09-microstructure-and-execution/README.md)** | *where the edge leaks out* | spread and mid · order-book imbalance · square-root impact · VWAP, TWAP, shortfall · Avellaneda-Stoikov | [`level09_microstructure.py`](qtmath/level09_microstructure.py) |
-| **[10 · Research & ML](levels/10-research-ml/README.md)** | *the art of not fooling yourself* | backtest biases · walk-forward · deflated Sharpe · precision, recall, F1 · regime HMM | [`level10_research_ml.py`](qtmath/level10_research_ml.py) |
+| Strategy | Period | Yearly return | Sharpe | Max drawdown |
+|---|---|---|---|---|
+| SPY buy & hold (benchmark) | Mar 2024 – Dec 2026 | 12.0% | 0.77 | 19.0% |
+| RSI-2 mean reversion | same | 8.5% | 1.28 | 6.9% |
+| Trend (SPY above its 200-day average) | same | 9.8% | 0.83 | 10.2% |
+| HMM regime filter | same | 6.7% | 0.60 | 10.2% |
+| QQQ intraday momentum (last hour) | Feb – Dec 2026 | 0.2% | 0.07 | 5.5% |
+| QQQ overnight drift | 5 years | −16.7% (+7.2% before costs) | −1.19 | 59.2% |
 
-## 🧭 Your path
-
-| You are | Focus on |
-|---|---|
-| 🌱 **Beginner** | 1 → 2 → 3 → 4, then build one backtest |
-| 📈 **Systematic trader** | add 5 → 8 → 9 → 10 |
-| 🎢 **Options trader** | add 6 → 7, then 8 |
-| 🔬 **Quant researcher** | heaviest on 1, 2, 5, 10 (Level 10 decides if any of it is real) |
-| 💻 **Quant developer** | 1 to 3, 9, plus software |
-| ⚡ **Quant trader** | 1, 7, 8, 9 |
-| 🛡️ **Risk quant** | 2, 3, 5, 8 |
+None beats simply holding the index on return. After counting every strategy tried, `qtmath-check` rates them
+all "no evidence of edge". The news bots can only be judged by forward paper trading: compare `news` against
+`pattern-only` trades in `pattern_trades_log.csv` after a few weeks.
 
 ---
 
-## 🤖 Use it with any AI
+## Tests
 
-**Tutor mode.** Paste [`data/tutor-prompt.txt`](data/tutor-prompt.txt) into Grok Bot, ChatGPT, Claude or Gemini. It asks your target role, teaches one level at a time, asks each interview question and grades your answer.
-
-**MCP mode.** The best option for Claude, Cursor and Codex: [connect the MCP server](#-plug-it-into-your-ai-mcp) and every number comes from a tested function.
-
-**Agent mode.** Give your coding agent the skill in [`skills/quant-trading-math/SKILL.md`](skills/quant-trading-math/SKILL.md). It tells the agent to stop doing the arithmetic in its head and call the tested `qtmath` function instead, and which level answers which question. Or send this one message:
-
-```text
-Clone https://github.com/51bodila/quant-trading-math, pip install it, read skills/quant-trading-math/SKILL.md, and use qtmath for every number in my trading system from now on.
+```powershell
+python -m pytest tests -q        # qtmath library: 226 tests
+python -m pytest strategies -q   # bots and rules: 74 tests (fake IBKR, fake AI, no network)
 ```
 
-**Data.** All 50 formulas as [`data/formulas.csv`](data/formulas.csv) and [`data/formulas.json`](data/formulas.json): level, formula, means, where it pays, interview question.
+## Credits and license
 
-## 🧪 Run the tests
-
-```bash
-git clone https://github.com/51bodila/quant-trading-math && cd quant-trading-math
-pip install -e ".[dev]"
-pytest -q        # 226 passed
-```
-
-## 📚 Learn it free
-
-MIT OCW 18.S096 (Mathematics with Applications in Finance) · 3Blue1Brown (Essence of Linear Algebra and Calculus) · Khan Academy (Statistics and Probability) · Kenneth French Data Library (free factor data) · StatQuest (statistics and ML, visually).
-
----
-
-## ⭐ Support
-
-If this helped you, **star the repo** so others can find it, and **[follow @51bodila on 𝕏](https://x.com/intent/follow?screen_name=51bodila)**. The interactive version of the sheet lives at **[quant-trading-math.fullist.dev](https://quant-trading-math.fullist.dev)**.
-
-## ⚖️ License & disclaimer
-
-MIT. See [LICENSE](LICENSE). Educational material, **not financial advice**. Trading involves risk of loss. Test on paper first.
-
-<div align="center"><sub>Made by <a href="https://x.com/51bodila">@51bodila</a></sub></div>
+- `qtmath` library, tests, level guides and MCP server: © **51bodila**, MIT license (see [LICENSE](LICENSE)).
+  Original README: [README_qtmath.md](README_qtmath.md).
+- `strategies/` (backtests, bots, records): added in this fork, under the same MIT license.
+- Trading through Interactive Brokers' TWS API via [`ib_async`](https://github.com/ib-api-reloaded/ib_async).
